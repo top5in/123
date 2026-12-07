@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 /**
- * Всего: 18 unit-тестов, пронумерованных UT-01—UT-18.
+ * В этом файле: 18 unit-тестов календарного модуля, пронумерованных UT-01—UT-18.
  * Входные данные и ожидаемый результат указаны комментарием перед каждым тестом.
  * По группам: pad — 2; dateKey/parseDateKey — 2; isPastDateTime — 3;
  * removeTaskById — 3; isTaskExpired — 3; buildCalendarDays — 5.
