@@ -22,7 +22,35 @@ import MaterialIcons from "@expo/vector-icons/MaterialIcons";
 
 import { ScreenContainer } from "@/components/screen-container";
 import { useColors } from "@/hooks/use-colors";
-import { buildCalendarDays, dateKey, isPastDateTime, isTaskExpired, pad, parseDateKey, removeTaskById } from "@/lib/planner";
+import { buildCalendarDays, dateKey, isPastDateTime, pad, parseDateKey } from "@/lib/planner";
+import {
+  createTaskRecord,
+  deleteTask as deleteTaskFromList,
+  formatMonth,
+  formatSelectedDate,
+  formatTaskCount,
+  getMonthNavigation,
+  getTasksForDate,
+  hasOpenTasksOnDate,
+  moveTaskOneDayForward,
+  normalizeExpiredTasks,
+  prepareWheelTime,
+  restoreTasks,
+  saveTasks,
+  toggleTaskCompletion,
+  upsertTask,
+  validateTaskDraft,
+  type PlannerTask,
+} from "@/lib/planner-domain";
+import {
+  cancelPlannerReminder,
+  requestNotificationAccess,
+  restorePendingAndroidAlarms,
+  schedulePlannerReminder,
+  type ReminderServices,
+} from "@/lib/planner-reminders";
+
+// Ф‑13 — здесь не реализуется: авторизация находится в hooks/use-auth.ts и lib/_core/*; синхронизации дел нет.
 
 Notifications.setNotificationHandler({
   handleNotification: async () => ({
@@ -33,16 +61,6 @@ Notifications.setNotificationHandler({
     shouldShowList: true,
   }),
 });
-
-type PlannerTask = {
-  id: string;
-  title: string;
-  date: string;
-  time: string;
-  done: boolean;
-  reminder: boolean;
-  notificationId?: string;
-};
 
 const TASKS_STORAGE_KEY = "daily-planner-tasks-v1";
 const WEEK_LABELS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
@@ -55,124 +73,55 @@ const TaskAlarm = NativeModules.TaskAlarm as {
   cancel(id: string): Promise<void>;
 } | undefined;
 
-function formatMonth(date: Date) {
-  const label = date.toLocaleDateString("ru-RU", { month: "long", year: "numeric" });
-  return label.charAt(0).toUpperCase() + label.slice(1);
-}
-
-function formatSelectedDate(key: string) {
-  const label = parseDateKey(key).toLocaleDateString("ru-RU", {
-    weekday: "long",
-    day: "numeric",
-    month: "long",
-  });
-  return label.charAt(0).toUpperCase() + label.slice(1);
-}
-
-function formatTaskCount(count: number) {
-  const lastTwo = count % 100;
-  const last = count % 10;
-  if (lastTwo >= 11 && lastTwo <= 14) return `${count} дел`;
-  if (last === 1) return `${count} дело`;
-  if (last >= 2 && last <= 4) return `${count} дела`;
-  return `${count} дел`;
-}
+const reminderServices: ReminderServices = {
+  getNotificationPermission: () => Notifications.getPermissionsAsync(),
+  requestNotificationPermission: () => Notifications.requestPermissionsAsync(),
+  cancelNotification: (id) => Notifications.cancelScheduledNotificationAsync(id),
+  scheduleNotification: (task, date) => Notifications.scheduleNotificationAsync({
+    content: {
+      title: "Время дела",
+      body: task.title,
+      data: { taskId: task.id },
+      sound: "default",
+      priority: Notifications.AndroidNotificationPriority.MAX,
+    },
+    trigger: {
+      type: Notifications.SchedulableTriggerInputTypes.DATE,
+      date,
+      channelId: "planner-alarm-reminders",
+    },
+  }),
+  ...(TaskAlarm ? {
+    canScheduleExactAlarms: () => TaskAlarm.canScheduleExactAlarms(),
+    requestExactAlarmPermission: () => TaskAlarm.requestExactAlarmPermission(),
+    scheduleExactAlarm: (task: PlannerTask, timestamp: number) => TaskAlarm.schedule(task.id, task.title, timestamp),
+    cancelExactAlarm: (id: string) => TaskAlarm.cancel(id),
+  } : {}),
+  storage: AsyncStorage,
+  onExactAlarmPermissionRequired: () => Alert.alert(
+    "Разрешите точные будильники",
+    "Android открыл настройки специального доступа. Разрешите будильники и вернитесь в приложение — задача будет автоматически назначена.",
+  ),
+};
 
 async function configureNotifications() {
-  const current = await Notifications.getPermissionsAsync();
-  if (current.status === "granted") return true;
-  const requested = await Notifications.requestPermissionsAsync();
-  return requested.status === "granted";
+  return requestNotificationAccess(reminderServices);
 }
 
 async function cancelReminder(id: string) {
-  if (Platform.OS === "android") {
-    await TaskAlarm?.cancel(id).catch(() => undefined);
-    // Also clear identifiers created by the previous expo-notifications Android implementation.
-    await Notifications.cancelScheduledNotificationAsync(id).catch(() => undefined);
-  } else if (Platform.OS === "ios") {
-    await Notifications.cancelScheduledNotificationAsync(id).catch(() => undefined);
-  }
+  await cancelPlannerReminder(id, Platform.OS as "android" | "ios" | "web" | "other", reminderServices);
 }
 
 async function scheduleReminder(task: PlannerTask) {
-  if (Platform.OS === "web" || !task.reminder) return undefined;
-  const [hour, minute] = task.time.split(":").map(Number);
-  const triggerDate = parseDateKey(task.date);
-  triggerDate.setHours(hour, minute, 0, 0);
-  if (triggerDate.getTime() <= Date.now()) return undefined;
-
-  if (Platform.OS === "android") {
-    if (!TaskAlarm) return undefined;
-    try {
-      let allowed = await TaskAlarm.canScheduleExactAlarms();
-      if (!allowed) {
-        await TaskAlarm.requestExactAlarmPermission();
-        Alert.alert("Разрешите точные будильники", "Android открыл настройки специального доступа. Разрешите будильники и вернитесь в приложение — задача будет автоматически назначена.");
-        return undefined;
-      }
-      allowed = await TaskAlarm.canScheduleExactAlarms();
-      if (!allowed) return undefined;
-      return await TaskAlarm.schedule(task.id, task.title, triggerDate.getTime());
-    } catch (error) {
-      Alert.alert("Будильник не установлен", error instanceof Error ? error.message : "Не удалось поставить точный будильник.");
-      return undefined;
-    }
-  }
-  try {
-    return await Notifications.scheduleNotificationAsync({
-      content: {
-        title: "Время дела",
-        body: task.title,
-        data: { taskId: task.id },
-        sound: "default",
-        priority: Notifications.AndroidNotificationPriority.MAX,
-      },
-      trigger: {
-        type: Notifications.SchedulableTriggerInputTypes.DATE,
-        date: triggerDate,
-        channelId: "planner-alarm-reminders",
-      },
-    });
-  } catch {
-    return undefined;
-  }
+  return schedulePlannerReminder(task, Platform.OS as "android" | "ios" | "web" | "other", reminderServices);
 }
 
 async function reschedulePendingAndroidAlarms() {
-  if (Platform.OS !== "android" || !TaskAlarm) return undefined;
-  const notificationPermission = await Notifications.getPermissionsAsync().catch(() => ({ status: "denied" as const }));
-  if (notificationPermission.status !== "granted") return undefined;
-  const exactAlarmAllowed = await TaskAlarm.canScheduleExactAlarms().catch(() => false);
-  if (!exactAlarmAllowed) return undefined;
-
-  const stored = await AsyncStorage.getItem(TASKS_STORAGE_KEY).catch(() => null);
-  if (!stored) return undefined;
-  let savedTasks: PlannerTask[];
-  try {
-    savedTasks = JSON.parse(stored) as PlannerTask[];
-  } catch {
-    return undefined;
-  }
-
-  let changed = false;
-  const updatedTasks = await Promise.all(savedTasks.map(async (task) => {
-    if (!task.reminder || task.done || task.notificationId || isPastDateTime(task.date, task.time)) return task;
-    const [hour, minute] = task.time.split(":").map(Number);
-    const target = parseDateKey(task.date);
-    target.setHours(hour, minute, 0, 0);
-    try {
-      const notificationId = await TaskAlarm.schedule(task.id, task.title, target.getTime());
-      changed = true;
-      return { ...task, notificationId };
-    } catch {
-      return task;
-    }
-  }));
-
-  if (!changed) return undefined;
-  await AsyncStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(updatedTasks));
-  return updatedTasks;
+  return restorePendingAndroidAlarms(
+    Platform.OS as "android" | "ios" | "web" | "other",
+    TASKS_STORAGE_KEY,
+    reminderServices,
+  );
 }
 
 const WHEEL_ROW_HEIGHT = 50;
@@ -266,19 +215,9 @@ export default function HomeScreen() {
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
-    AsyncStorage.getItem(TASKS_STORAGE_KEY)
-      .then((stored) => {
-        if (stored) {
-          const savedTasks = JSON.parse(stored) as PlannerTask[];
-          const normalizedTasks = savedTasks.map((task) => ({
-            ...task,
-            done: task.done || isTaskExpired(task.date, task.time),
-          }));
-          setTasks(normalizedTasks);
-          if (JSON.stringify(normalizedTasks) !== JSON.stringify(savedTasks)) {
-            void AsyncStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(normalizedTasks));
-          }
-        }
+    restoreTasks(AsyncStorage, TASKS_STORAGE_KEY)
+      .then((restoredTasks) => {
+        if (restoredTasks) setTasks(restoredTasks);
       })
       .catch(() => undefined)
       .finally(() => setIsLoading(false));
@@ -292,10 +231,7 @@ export default function HomeScreen() {
     if (isLoading || tasks.length === 0) return;
     const timer = setInterval(() => {
       setTasks((currentTasks) => {
-        const normalizedTasks = currentTasks.map((task) => ({
-          ...task,
-          done: task.done || isTaskExpired(task.date, task.time),
-        }));
+        const normalizedTasks = normalizeExpiredTasks(currentTasks);
         if (normalizedTasks.some((task, index) => task.done !== currentTasks[index].done)) {
           void AsyncStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(normalizedTasks));
         }
@@ -331,21 +267,35 @@ export default function HomeScreen() {
     };
   }, [isLoading, tasks]);
 
+  // Ф‑12 — Начало: сохранить дела локально.
   const persistTasks = async (nextTasks: PlannerTask[]) => {
     setTasks(nextTasks);
-    await AsyncStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(nextTasks));
+    await saveTasks(AsyncStorage, TASKS_STORAGE_KEY, nextTasks);
   };
 
+  // Ф‑12 — Конец: сохранить дела локально.
   const calendarDays = useMemo(
     () => buildCalendarDays(visibleMonth, todayKey),
     [visibleMonth, todayKey],
   );
 
   const selectedTasks = useMemo(
-    () => tasks.filter((task) => task.date === selectedDate).sort((a, b) => a.time.localeCompare(b.time)),
+    () => getTasksForDate(tasks, selectedDate),
     [selectedDate, tasks],
   );
 
+  // Ф‑02 — Начало: выбрать дату календаря.
+  const selectDate = (date: string) => {
+    setSelectedDate(date);
+    void Haptics.selectionAsync().catch(() => undefined);
+  };
+  // Ф‑02 — Конец: выбрать дату.
+
+  // Ф‑09 — Начало: проверить, есть ли незавершённое дело на дату.
+  const hasOpenTasks = (date: string) => hasOpenTasksOnDate(tasks, date);
+  // Ф‑09 — Конец: проверить занятость даты.
+
+  // Ф‑03/04 — Начало: открыть форму создания или редактирования.
   const openComposer = (task?: PlannerTask) => {
     setEditingTaskId(task?.id ?? null);
     setTitle(task?.title ?? "");
@@ -354,6 +304,8 @@ export default function HomeScreen() {
     setShowComposer(true);
   };
 
+  // Ф‑03/04 — Конец: открыть форму.
+  // Ф‑03/04 — Начало: открыть выбор времени.
   const openTimePicker = () => {
     const [hour, minute] = time.split(":").map(Number);
     setPickerHour(Number.isFinite(hour) ? hour : 9);
@@ -363,45 +315,47 @@ export default function HomeScreen() {
     setShowTimePicker(true);
   };
 
+  // Ф‑03/04 — Конец: открыть выбор времени.
+  // Ф‑03/04 — Начало: применить выбранное время.
   const applyTime = () => {
-    const minutes = pickerMinutes.replace(/\D/g, "").slice(0, 2).padStart(2, "0");
-    if (!/^([0-5]\d)$/.test(minutes)) {
-      Alert.alert("Проверьте минуты", "Введите значение от 00 до 59.");
+    const selectedTime = prepareWheelTime(pickerHour, pickerMinutes);
+    if (!selectedTime) {
+      Alert.alert("Проверьте время", "Введите часы от 00 до 23 и минуты от 00 до 59.");
       return;
     }
-    setTime(`${pad(pickerHour)}:${minutes}`);
+    setTime(selectedTime);
     setShowTimePicker(false);
     setShowComposer(true);
   };
 
+  // Ф‑03/04 — Конец: применить время.
+  // Ф‑03/04 — Начало: закрыть выбор времени.
   const closeTimePicker = () => {
     setShowTimePicker(false);
     setShowComposer(true);
   };
 
+  // Ф‑03/04 — Конец: закрыть выбор времени.
+  // Ф‑03/04 — Начало: создать дело или сохранить изменения.
   const saveTask = async () => {
-    const cleanTitle = title.trim();
-    if (!cleanTitle) {
+    const validationError = validateTaskDraft(title, time, selectedDate);
+    if (validationError === "empty-title") {
       Alert.alert("Добавьте название", "Напишите, что нужно сделать.");
       return;
     }
-    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
+    if (validationError === "invalid-time") {
       Alert.alert("Проверьте время", "Используйте формат ЧЧ:ММ, например 18:30.");
       return;
     }
-    if (isPastDateTime(selectedDate, time)) {
+    if (validationError === "past-time") {
       Alert.alert("Это время уже прошло", "Выберите время позже текущего или будущую дату.");
       return;
     }
 
-    const nextTask: PlannerTask = {
-      id: editingTaskId ?? `${Date.now()}`,
-      title: cleanTitle,
-      date: selectedDate,
-      time,
-      done: false,
-      reminder,
-    };
+    const nextTask = createTaskRecord(
+      { title, date: selectedDate, time, reminder },
+      editingTaskId ?? `${Date.now()}`,
+    );
 
     const previousTask = editingTaskId ? tasks.find((task) => task.id === editingTaskId) : undefined;
     if (previousTask?.notificationId) {
@@ -418,33 +372,37 @@ export default function HomeScreen() {
       }
     }
 
-    const nextTasks = editingTaskId
-      ? tasks.map((task) => task.id === editingTaskId ? { ...nextTask, done: task.done } : task)
-      : [...tasks, nextTask];
+    const nextTasks = upsertTask(tasks, nextTask, editingTaskId);
     await persistTasks(nextTasks);
     setShowComposer(false);
     setEditingTaskId(null);
     await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
   };
 
+  // Ф‑03/04 — Конец: сохранить дело.
+  // Ф‑05 — Начало: отметить дело выполненным или вернуть отметку.
   const toggleTask = async (task: PlannerTask) => {
-    const nextDone = !task.done;
-    if (nextDone && task.notificationId) {
-      await cancelReminder(task.notificationId);
+    const transition = toggleTaskCompletion(tasks, task.id);
+    if (transition.cancelledReminderId) {
+      await cancelReminder(transition.cancelledReminderId);
     }
-    const nextTasks = tasks.map((item) => item.id === task.id ? { ...item, done: nextDone } : item);
+    const nextTasks = transition.tasks;
     await persistTasks(nextTasks);
     await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
   };
 
+  // Ф‑05 — Конец: переключить отметку.
+  // Ф‑06 — Начало: удалить дело и его напоминание.
   const deleteTask = async (task: PlannerTask) => {
     if (task.notificationId) {
       await cancelReminder(task.notificationId);
     }
-    await persistTasks(removeTaskById(tasks, task.id));
+    await persistTasks(deleteTaskFromList(tasks, task.id));
     setActionTask(null);
   };
 
+  // Ф‑06 — Конец: удалить дело.
+  // Ф‑06 — Начало: запросить подтверждение удаления.
   const removeTask = (task: PlannerTask) => {
     if (Platform.OS === "web") {
       if (typeof window === "undefined" || window.confirm(`Удалить дело «${task.title}»?`)) {
@@ -458,31 +416,37 @@ export default function HomeScreen() {
     ]);
   };
 
+  // Ф‑06 — Конец: подтверждение удаления.
+  // Ф‑04 — Начало: открыть выбранное дело для редактирования.
   const editSelectedTask = () => {
     const task = actionTask;
     setActionTask(null);
     if (task) openComposer(task);
   };
 
+  // Ф‑04 — Конец: открыть редактирование.
+  // Ф‑06 — Начало: удалить выбранное дело из меню.
   const deleteSelectedTask = () => {
     const task = actionTask;
     setActionTask(null);
     if (task) removeTask(task);
   };
 
+  // Ф‑06 — Конец: удалить из меню.
+  // Ф‑01 — Начало: переключить месяц календаря.
   const moveMonth = (delta: number) => {
-    const nextMonth = new Date(visibleMonth.getFullYear(), visibleMonth.getMonth() + delta, 1);
-    setVisibleMonth(nextMonth);
-    setSelectedDate(dateKey(nextMonth));
+    const next = getMonthNavigation(visibleMonth, delta);
+    setVisibleMonth(next.visibleMonth);
+    setSelectedDate(next.selectedDate);
   };
 
+  // Ф‑01 — Конец: переключение месяца.
+  // Ф‑07 — Начало: перенести дело на следующий день.
   const moveTaskToTomorrow = async (task: PlannerTask) => {
     if (task.notificationId) {
       await cancelReminder(task.notificationId);
     }
-    const tomorrow = parseDateKey(task.date);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    const movedTask: PlannerTask = { ...task, date: dateKey(tomorrow), done: false, notificationId: undefined };
+    const movedTask = moveTaskOneDayForward(task);
     if (Platform.OS !== "web" && !isPastDateTime(movedTask.date, movedTask.time)) {
       const allowed = await configureNotifications();
       if (allowed) {
@@ -496,6 +460,7 @@ export default function HomeScreen() {
     setActionTask(null);
   };
 
+  // Ф‑07 — Конец: перенос дела.
   return (
     <ScreenContainer containerClassName="bg-background" className="px-5">
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
@@ -511,6 +476,7 @@ export default function HomeScreen() {
           </Pressable>
         </View>
 
+        {/* Ф‑01/02/09 — Начало: календарь, выбор даты и индикатор занятости. */}
         <View style={[styles.monthCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
           <View style={styles.monthHeader}>
             <Pressable onPress={() => moveMonth(-1)} style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}>
@@ -534,16 +500,13 @@ export default function HomeScreen() {
             columnWrapperStyle={styles.calendarRow}
             renderItem={({ item }) => {
               const selected = item.date === selectedDate;
-              const dayHasTasks = tasks.some((task) => task.date === item.date && !task.done);
+              const dayHasTasks = hasOpenTasks(item.date);
               return (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={parseDateKey(item.date).toLocaleDateString("ru-RU", { weekday: "long", day: "numeric", month: "long" })}
                   accessibilityState={{ selected }}
-                  onPress={() => {
-                    setSelectedDate(item.date);
-                    void Haptics.selectionAsync().catch(() => undefined);
-                  }}
+                  onPress={() => selectDate(item.date)}
                   style={({ pressed }) => [
                     styles.dayCell,
                     pressed && styles.pressed,
@@ -564,6 +527,8 @@ export default function HomeScreen() {
           />
         </View>
 
+        {/* Ф‑01/02/09 — Конец: календарь. */}
+        {/* Ф‑08 — Начало: список дел выбранного дня. */}
         <View style={styles.sectionHeader}>
           <View>
             <Text style={[styles.sectionTitle, { color: colors.foreground }]}>{formatSelectedDate(selectedDate)}</Text>
@@ -581,6 +546,7 @@ export default function HomeScreen() {
           </Pressable>
         )}
 
+        {/* Ф‑08: дела выбранного дня, отсортированные по времени. */}
         {isLoading ? (
           <View style={styles.emptyState}>
             <Text style={[styles.emptyTitle, { color: colors.foreground }]}>Загружаем ваш план…</Text>
@@ -639,6 +605,7 @@ export default function HomeScreen() {
           />
         )}
 
+        {/* Ф‑08 — Конец: список дел выбранного дня. */}
         <View style={[styles.tipCard, { backgroundColor: "#E9F3EE" }]}>
           <View style={[styles.tipIcon, { backgroundColor: "#D1E9DE" }]}><MaterialIcons name="lightbulb-outline" size={20} color={GREEN} /></View>
           <View style={styles.tipCopy}>
@@ -741,6 +708,7 @@ export default function HomeScreen() {
         </KeyboardAvoidingView>
       </Modal>
 
+      {/* Ф‑03/04: форма создания и редактирования дела. */}
       <Modal visible={showComposer} transparent animationType="slide" onRequestClose={() => setShowComposer(false)}>
         <KeyboardAvoidingView style={styles.modalRoot} behavior={Platform.OS === "ios" ? "padding" : undefined}>
           <Pressable style={styles.modalBackdrop} onPress={() => setShowComposer(false)} />
